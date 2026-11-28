@@ -1,14 +1,21 @@
 <!-- Impulse PT APRE10 Calculator: paste into a WordPress "Custom HTML" block (or Elementor "HTML" widget). -->
-<iframe id="impulse-apre10" src="https://alexpeters-impulse.github.io/apre/"
-        title="APRE10 Calculator" loading="lazy"
+<iframe id="impulse-apre10" title="APRE10 Calculator"
         style="width:100%;min-height:900px;border:0;display:block;"></iframe>
 <script>
 (function () {
+  var APP = 'https://alexpeters-impulse.github.io/apre/';
   var f = document.getElementById('impulse-apre10');
+  var page = location.href.split('#')[0];
+  // Pass this page's address (so personal links point here) and any saved-progress link data to the app.
+  var data = /^#apre=[zj][A-Za-z0-9_-]+$/.test(location.hash) ? location.hash : '';
+  f.src = APP + '?host=' + encodeURIComponent(page) + data;
   window.addEventListener('message', function (e) {
     if (e.origin !== 'https://alexpeters-impulse.github.io' || !e.data) return;
     if (e.data.type === 'impulse-apre10-height') f.style.height = (e.data.height + 4) + 'px';
     if (e.data.type === 'impulse-apre10-scrolltop') f.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (e.data.type === 'impulse-apre10-link' && /^(#apre=[zj][A-Za-z0-9_-]+)?$/.test(e.data.hash)) {
+      history.replaceState(null, '', page + e.data.hash);
+    }
   });
 })();
 </script>

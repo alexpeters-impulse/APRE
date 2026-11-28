@@ -171,6 +171,15 @@
   svg.chart { width: 100%; height: 160px; display: block; margin: 8px 0 4px; }
   select { width: 100%; padding: 10px; font-size: 1rem; border: 1.5px solid #cfcfc8; border-radius: 4px; background: #fff; margin-top: 6px; }
 
+  .linkbox { background: var(--paper); border: 1px solid var(--line); border-left: 4px solid var(--green); border-radius: 4px; padding: 16px; margin: 16px 0; }
+  .linkbox .lbl { font-family: var(--head); font-size: 1.05rem; }
+  .linkbox p { margin: 6px 0 10px; font-size: .9rem; }
+  .linkbox input { font-size: .85rem; padding: 10px; color: var(--muted); margin-top: 0; }
+  .linkbox details { margin-top: 12px; font-size: .9rem; }
+  .linkbox summary { cursor: pointer; color: var(--green-dark); font-weight: 600; }
+  .linkbox .fine { font-size: .78rem; color: var(--muted); margin: 12px 0 0; }
+  .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--ink); color: #fff;
+    padding: 12px 18px; border-radius: 4px; font-size: .9rem; z-index: 10; max-width: 90vw; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
   footer { text-align: center; color: var(--muted); font-size: .8rem; padding: 0 16px 28px; }
   footer a { color: var(--green-dark); }
 
@@ -251,10 +260,88 @@
   /* ---------- State (persisted so a refresh mid-workout is safe) ---------- */
   const KEY = 'impulse-apre10-session';
   const HKEY = 'impulse-apre10-history';
+  // localStorage with an in-memory fallback (some browsers block storage inside iframes).
+  const mem = {};
   const store = {
-    get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+    get(k, d) { try { const v = localStorage.getItem(k); if (v) return JSON.parse(v); } catch {} return k in mem ? JSON.parse(mem[k]) : d; },
+    set(k, v) { mem[k] = JSON.stringify(v); try { localStorage.setItem(k, mem[k]); } catch {} }
   };
+
+  /* ---------- History + personal link ----------
+     The link stores the workout log after "#apre=". Browsers never send the part
+     after "#" to any server, and the log holds no name or contact details. */
+  const DAY = 864e5;
+  const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 6e4) / DAY);
+  const dayStr = d => new Date(d * DAY).toLocaleDateString(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+
+  function loadHist() {
+    return store.get(HKEY, []).map(x => x.id ? x : Object.assign({}, x, {   // migrate v0 entries
+      id: newId(), day: Math.floor(Date.parse(x.date) / DAY) || today()
+    }));
+  }
+  function saveHist(h) {
+    h.sort((a, b) => a.day - b.day || (a.id < b.id ? -1 : 1));
+    store.set(HKEY, h); updateLink();
+  }
+  function mergeHist(incoming) {
+    const h = loadHist(), ids = new Set(h.map(x => x.id)); let added = 0;
+    incoming.forEach(x => { if (!ids.has(x.id)) { h.push(x); ids.add(x.id); added++; } });
+    saveHist(h); return added;
+  }
+
+  const b64u = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+  const canZip = 'CompressionStream' in window;
+  const pipe = async (bytes, T) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new T('deflate-raw'))).arrayBuffer());
+
+  async function encode(h) {
+    const ex = [...new Set(h.map(x => x.exercise))];
+    const json = JSON.stringify({ v: 1, s: [S.unit, S.pct, S.inc], e: ex,
+      w: h.map(x => [x.id, x.day, ex.indexOf(x.exercise), x.unit === 'kg' ? 1 : 0, x.pct, x.set3, x.r3, x.set4, x.r4, x.next]) });
+    const raw = new TextEncoder().encode(json);
+    return canZip ? 'z' + b64u(await pipe(raw, CompressionStream)) : 'j' + b64u(raw);
+  }
+  async function decode(str) {
+    let bytes = unb64u(str.slice(1));
+    if (str[0] === 'z') bytes = await pipe(bytes, DecompressionStream);
+    const d = JSON.parse(new TextDecoder().decode(bytes));
+    return { settings: d.s, hist: d.w.map(r => ({ id: r[0], day: r[1], exercise: d.e[r[2]] || 'Exercise', unit: r[3] ? 'kg' : 'lb',
+      pct: r[4], set3: r[5], r3: r[6], set4: r[7], r4: r[8], next: r[9] })) };
+  }
+
+  // Where the link should point: the WordPress page when embedded (passed as ?host=), otherwise this page.
+  const params = new URLSearchParams(location.search);
+  const hostParam = params.get('host');
+  // Only your own site may host the app, so a tampered ?host= cannot send patients' links elsewhere.
+  const okHost = u => { try { const x = new URL(u); return (x.protocol === 'https:' && /(^|\.)impulseptwny\.com$/i.test(x.hostname)) || x.hostname === 'localhost'; } catch { return false; } };
+  const linkBase = (hostParam && okHost(hostParam) ? hostParam : location.href).split('#')[0];
+  let personalLink = '';
+  async function updateLink() {
+    const h = store.get(HKEY, []);
+    personalLink = h.length ? `${linkBase}#apre=${await encode(h)}` : '';
+    const frag = personalLink ? personalLink.slice(personalLink.indexOf('#')) : ' ';
+    if (window.self === window.top) history.replaceState(null, '', frag === ' ' ? location.pathname + location.search : frag);
+    else parent.postMessage({ type: 'impulse-apre10-link', hash: frag.trim() }, '*');
+    document.querySelectorAll('[data-link-out]').forEach(el => { el.value = personalLink; });
+  }
+
+  function linkPanel(fresh) {
+    if (!store.get(HKEY, []).length) return '';
+    const share = navigator.share ? '<button class="btn" data-act="share-link">Share my link</button>' : '';
+    return `<div class="linkbox">
+      <div class="lbl">${fresh ? 'Your personal link was updated' : 'Your personal link'}</div>
+      <p>This link holds your whole workout log. Open it on any phone or computer to pick up where you left off.
+      Save the <b>newest</b> link after each workout.</p>
+      <input type="text" readonly data-link-out aria-label="Your personal link" value="${esc(personalLink)}">
+      <div class="actions" style="margin-top:10px">${share}<button class="btn ${share ? 'ghost' : ''}" data-act="copy-link">Copy link</button></div>
+      <details><summary>How to keep it handy</summary><ul class="plain">
+        <li><b>iPhone (Safari):</b> tap Share, then <b>Add to Home Screen</b> or <b>Add Bookmark</b>.</li>
+        <li><b>Android (Chrome):</b> tap the &#8942; menu, then <b>Add to Home screen</b> or the &#9734; star.</li>
+        <li>Or text or email the link to yourself.</li></ul></details>
+      <p class="fine">No name or contact info is stored. Anyone with this link can see the workouts in it, so share it only with people you trust, like your PT.</p>
+    </div>`;
+  }
   const fresh = () => ({ step: 0, exercise: '', unit: 'lb', rm: null, pct: 5, inc: 5, r1: 12, r2: 10, r3: null, r4: null, saved: false });
   let S = Object.assign(fresh(), store.get(KEY, {}));
   let view = 'calc';
@@ -404,6 +491,7 @@
         <button class="btn" data-act="save" ${S.saved ? 'disabled' : ''}>${S.saved ? 'Saved' : 'Save to history'}</button>
         <button class="btn ghost" data-act="new">New workout</button>
       </div>
+      ${S.saved ? linkPanel(true) : ''}
       <div class="actions" style="margin-top:10px">
         <button class="btn secondary" style="flex:1" data-act="back">Edit Set 4</button>
         <button class="btn secondary" style="flex:1" data-act="print">Print</button>
@@ -412,21 +500,22 @@
   }
 
   function vHistory() {
-    const h = store.get(HKEY, []);
+    const h = loadHist();
     if (!h.length) return `<div class="card"><div class="eyebrow">History</div><h2>Your progress</h2>
-      <div class="empty">No workouts saved yet.<br>Finish a workout and tap <b>Save to history</b>.<br><small>History is stored only on this device.</small></div></div>`;
+      <div class="empty">No workouts saved yet.<br>Finish a workout and tap <b>Save to history</b>.<br><small>You will then get a personal link to keep your progress.</small></div></div>`;
     const exs = [...new Set(h.map(x => x.exercise))];
     const sel = window.__histEx && exs.includes(window.__histEx) ? window.__histEx : exs[0];
     const pts = h.filter(x => x.exercise === sel);
     return `<div class="card"><div class="eyebrow">History</div><h2>Your progress</h2>
+      ${linkPanel(false)}
       <label class="field" for="hist-ex">Exercise</label>
       <select id="hist-ex">${exs.map(e => `<option ${e === sel ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select>
       ${chart(pts)}
       ${pts.slice().reverse().map(x => `<div class="hist-item"><div><div class="ex">${esc(x.exercise)}</div>
-        <div class="meta">${esc(x.date)} &middot; Set 3: ${fmt(x.set3)} &times; ${x.r3} &middot; Set 4: ${fmt(x.set4)} &times; ${x.r4}</div></div>
+        <div class="meta">${dayStr(x.day)} &middot; Set 3: ${fmt(x.set3)} &times; ${x.r3} &middot; Set 4: ${fmt(x.set4)} &times; ${x.r4}</div></div>
         <div class="w">${fmt(x.next)} ${x.unit}<div class="meta">next 10RM</div></div></div>`).join('')}
       <div class="actions"><button class="btn secondary" style="flex:1" data-act="clear">Clear history</button></div>
-      <p style="font-size:.8rem;color:var(--muted);text-align:center">History is stored only on this device and browser.</p></div>`;
+      <p style="font-size:.8rem;color:var(--muted);text-align:center">Clearing removes workouts from this device. Old links you saved still work.</p></div>`;
   }
 
   function chart(pts) {
@@ -512,6 +601,13 @@
     if (hs) hs.addEventListener('change', () => { window.__histEx = hs.value; render(); });
   }
 
+  function selectLink() { const i = app.querySelector('[data-link-out]'); if (i) { i.focus(); i.select(); } }
+
+  function toast(msg) {
+    const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg;
+    document.body.appendChild(t); setTimeout(() => t.remove(), 4000);
+  }
+
   function go(step) { S.step = step; save(); render(); window.scrollTo({ top: 0 }); scrollParent(); }
 
   app.addEventListener('click', e => {
@@ -542,10 +638,10 @@
     }
     if (act === 'save') {
       const p = plan(S), a4 = adjust(p.set3, S.r3, S.pct, S.inc), nx = adjust(a4.weight, S.r4, S.pct, S.inc);
-      const h = store.get(HKEY, []);
-      h.push({ date: new Date().toLocaleDateString(), exercise: S.exercise || 'Exercise', unit: S.unit, pct: S.pct,
+      const h = loadHist();
+      h.push({ id: newId(), day: today(), exercise: S.exercise || 'Exercise', unit: S.unit, pct: S.pct,
                set3: p.set3, r3: S.r3, set4: a4.weight, r4: S.r4, next: nx.weight });
-      store.set(HKEY, h); S.saved = true; save(); render(); return;
+      S.saved = true; save(); saveHist(h); render(); return;
     }
     if (act === 'new') {
       const p = plan(S), nx = adjust(adjust(p.set3, S.r3, S.pct, S.inc).weight, S.r4, S.pct, S.inc).weight;
@@ -553,7 +649,14 @@
       S = Object.assign(fresh(), keep); return go(0);
     }
     if (act === 'print') return window.print();
-    if (act === 'clear') { if (confirm('Delete all saved workouts on this device?')) { store.set(HKEY, []); render(); } return; }
+    if (act === 'clear') { if (confirm('Delete all saved workouts on this device?')) { saveHist([]); render(); } return; }
+    if (act === 'copy-link') {
+      const done = () => { b.textContent = 'Copied!'; setTimeout(() => { b.textContent = 'Copy link'; }, 1800); };
+      if (navigator.clipboard) navigator.clipboard.writeText(personalLink).then(done, () => selectLink());
+      else selectLink();
+      return;
+    }
+    if (act === 'share-link') { navigator.share({ title: 'My APRE10 workouts', url: personalLink }).catch(() => {}); return; }
   });
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => { view = t.dataset.view; render(); }));
@@ -563,14 +666,34 @@
   if (embedded || /[?&]embed=1/.test(location.search)) document.body.classList.add('embed');
   function notifyHeight() {
     if (!embedded) return;
-    requestAnimationFrame(() => parent.postMessage({ type: 'impulse-apre10-height', height: document.documentElement.scrollHeight }, '*'));
+    requestAnimationFrame(() => parent.postMessage({ type: 'impulse-apre10-height', height: Math.ceil(document.body.getBoundingClientRect().height) }, '*'));
   }
   function scrollParent() { if (embedded) parent.postMessage({ type: 'impulse-apre10-scrolltop' }, '*'); }
   if (embedded && 'ResizeObserver' in window) new ResizeObserver(notifyHeight).observe(document.body);
 
   // Expose pure logic for testing.
-  window.APRE10 = { adjust, plan, tierFor, TIERS };
+  window.APRE10 = { adjust, plan, tierFor, TIERS, encode, decode };
+
+  async function boot() {
+    const m = location.hash.match(/^#apre=([zj][A-Za-z0-9_-]+)$/);
+    if (m) {
+      try {
+        const d = await decode(m[1]);
+        const fromLink = !loadHist().length;
+        const added = mergeHist(d.hist);
+        if (fromLink && d.settings && S.step === 0) { S.unit = d.settings[0]; S.pct = d.settings[1]; S.inc = d.settings[2]; }
+        const last = d.hist[d.hist.length - 1];
+        if (last && S.step === 0 && !S.rm) { S.exercise = last.exercise; S.rm = last.next; S.unit = last.unit; }
+        save();
+        if (added) toast(`Welcome back! Loaded ${added} workout${added > 1 ? 's' : ''} from your link.`);
+      } catch (e) { toast('That link could not be read. Your saved workouts on this device are unchanged.'); }
+    }
+    await updateLink();
+    render();
+  }
   render();
+  boot();
+  window.addEventListener('hashchange', () => boot());
 })();
 </script>
 </body>
