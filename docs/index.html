@@ -222,39 +222,61 @@
 (() => {
   'use strict';
 
-  /* ---------- APRE10 protocol ----------
-     Set 1: 12 reps @ 50% of 10RM
-     Set 2: 10 reps @ 75% of 10RM
-     Set 3: max reps @ 100% of 10RM  -> reps set the Set 4 weight
-     Set 4: max reps @ adjusted wt   -> reps set next session's 10RM
-     Adjustments are a percentage of the current weight. "step" is 5 or 10. */
+  /* ---------- APRE10 protocol (Mann et al. 2010) ----------
+     Set 1: 12 reps @ 50% of 10RM, Set 2: 10 reps @ 75% of 10RM (warm-ups round DOWN)
+     Set 3: max good-form reps @ 10RM   -> reps set the Set 4 load
+     Set 4: max good-form reps @ adjusted load -> reps set next session's 10RM
+     Adjusted loads round to the nearest increment (ties round down). If rounding cancels a
+     change, move one increment that way. Decreases are always allowed down to MIN_LOAD
+     (one increment). An increase bigger than MAX_INCREASE_PCT is held and flagged. */
+  const MAX_INCREASE_PCT = 15;
   const TIERS = [
-    { min: 0,  max: 6,        mult: -1,   label: '0 to 6' },
-    { min: 7,  max: 8,        mult: -0.5, label: '7 or 8' },
-    { min: 9,  max: 11,       mult: 0,    label: '9 to 11' },
-    { min: 12, max: 16,       mult: 1,    label: '12 to 16' },
-    { min: 17, max: Infinity, mult: 1.5,  label: '17 or more' }
+    { min: 0,  max: 3,        pct: -10,  label: '0 to 3',   mann: 'Not in chart', flag: true },
+    { min: 4,  max: 6,        pct: -5,   label: '4 to 6',   mann: '-5 to 10 lb' },
+    { min: 7,  max: 8,        pct: -2.5, label: '7 or 8',   mann: '-0 to 5 lb' },
+    { min: 9,  max: 11,       pct: 0,    label: '9 to 11',  mann: 'No change' },
+    { min: 12, max: 16,       pct: 5,    label: '12 to 16', mann: '+5 to 10 lb' },
+    { min: 17, max: Infinity, pct: 7.5,  label: '17 or more', mann: '+10 to 15 lb' }
   ];
+  const EPS = 1e-9;
   const tierFor = reps => TIERS.find(t => reps >= t.min && reps <= t.max);
-  const roundTo = (w, inc) => Math.round(w / inc) * inc;
+  const roundDown = (w, inc) => Math.floor(w / inc + EPS) * inc;
+  const roundNearestTieDown = (w, inc) => Math.ceil(w / inc - 0.5 - EPS) * inc;
   const fmt = n => (Math.round(n * 100) / 100).toString();
 
-  function adjust(weight, reps, step, inc) {
-    const pct = tierFor(reps).mult * step;
-    let next = roundTo(weight * (1 + pct / 100), inc);
-    // Guarantee a visible change when the protocol calls for one, even on light loads.
+  // Returns { weight, pct (table %), flag: null | 'low' | 'cap', tried (load that was held back) }
+  function adjust(weight, reps, inc) {
+    const t = tierFor(reps), pct = t.pct;
+    let next = roundNearestTieDown(weight * (1 + pct / 100), inc);
     if (pct > 0 && next <= weight) next = weight + inc;
     if (pct < 0 && next >= weight) next = weight - inc;
-    next = Math.max(inc, next);
-    return { weight: next, pct };
+    if (pct < 0) next = Math.max(inc, next);
+    if (pct > 0 && (next - weight) / weight * 100 > MAX_INCREASE_PCT + EPS) {
+      return { weight, pct, flag: 'cap', tried: next };
+    }
+    return { weight: next, pct, flag: t.flag ? 'low' : null };
   }
 
   function plan(s) {
     return {
-      set1: Math.max(s.inc, roundTo(s.rm * 0.5, s.inc)),
-      set2: Math.max(s.inc, roundTo(s.rm * 0.75, s.inc)),
+      set1: Math.max(s.inc, roundDown(s.rm * 0.5, s.inc)),
+      set2: Math.max(s.inc, roundDown(s.rm * 0.75, s.inc)),
       set3: s.rm
     };
+  }
+
+  // One full session from the current state.
+  function session(s) {
+    const p = plan(s);
+    const a4 = adjust(p.set3, s.r3 ?? 10, s.inc);
+    const nx = s.r4 == null ? null : adjust(a4.weight, s.r4, s.inc);
+    return { p, a4, nx };
+  }
+
+  function flagNote(a, reps, setName, unit) {
+    if (a.flag === 'low') return `<div class="note warn"><b>Check in with your PT.</b> Only ${reps} good-form rep${reps === 1 ? '' : 's'} on ${setName}, so the load drops 10%. Your PT may want to review this exercise.</div>`;
+    if (a.flag === 'cap') return `<div class="note warn"><b>Load held for PT review.</b> You earned an increase, but the next step up (${fmt(a.tried)} ${unit}) would be a +${fmt((a.tried - a.weight) / a.weight * 100)}% jump, more than the ${MAX_INCREASE_PCT}% limit. Stay at ${fmt(a.weight)} ${unit} and ask your PT about a smaller increment.</div>`;
+    return '';
   }
 
   /* ---------- State (persisted so a refresh mid-workout is safe) ---------- */
@@ -297,8 +319,8 @@
 
   async function encode(h) {
     const ex = [...new Set(h.map(x => x.exercise))];
-    const json = JSON.stringify({ v: 1, s: [S.unit, S.pct, S.inc], e: ex,
-      w: h.map(x => [x.id, x.day, ex.indexOf(x.exercise), x.unit === 'kg' ? 1 : 0, x.pct, x.set3, x.r3, x.set4, x.r4, x.next]) });
+    const json = JSON.stringify({ v: 1, s: [S.unit, 0, S.inc], e: ex,
+      w: h.map(x => [x.id, x.day, ex.indexOf(x.exercise), x.unit === 'kg' ? 1 : 0, x.pct, x.set3, x.r3, x.set4, x.r4, x.next, x.flag || '']) });
     const raw = new TextEncoder().encode(json);
     return canZip ? 'z' + b64u(await pipe(raw, CompressionStream)) : 'j' + b64u(raw);
   }
@@ -307,7 +329,7 @@
     if (str[0] === 'z') bytes = await pipe(bytes, DecompressionStream);
     const d = JSON.parse(new TextDecoder().decode(bytes));
     return { settings: d.s, hist: d.w.map(r => ({ id: r[0], day: r[1], exercise: d.e[r[2]] || 'Exercise', unit: r[3] ? 'kg' : 'lb',
-      pct: r[4], set3: r[5], r3: r[6], set4: r[7], r4: r[8], next: r[9] })) };
+      pct: r[4], set3: r[5], r3: r[6], set4: r[7], r4: r[8], next: r[9], flag: r[10] || '' })) };
   }
 
   // Where the link should point: the WordPress page when embedded (passed as ?host=), otherwise this page.
@@ -342,7 +364,7 @@
       <p class="fine">No name or contact info is stored. Anyone with this link can see the workouts in it, so share it only with people you trust, like your PT.</p>
     </div>`;
   }
-  const fresh = () => ({ step: 0, exercise: '', unit: 'lb', rm: null, pct: 5, inc: 5, r1: 12, r2: 10, r3: null, r4: null, saved: false });
+  const fresh = () => ({ step: 0, exercise: '', unit: 'lb', rm: null, inc: 5, r1: 12, r2: 10, r3: null, r4: null, saved: false });
   let S = Object.assign(fresh(), store.get(KEY, {}));
   let view = 'calc';
   const save = () => store.set(KEY, S);
@@ -396,9 +418,11 @@
       <input id="${id}" type="number" inputmode="numeric" min="0" max="60" step="1" value="${val ?? ''}" placeholder="0" aria-label="Reps completed">
       <button type="button" data-bump="${id}" data-d="1" aria-label="One more rep">+</button></div>`;
 
-  function chip(pct) {
-    const cls = pct > 0 ? 'pos' : pct < 0 ? 'neg' : 'neu';
-    const txt = pct > 0 ? `+${fmt(pct)}%` : pct < 0 ? `${fmt(pct)}%` : 'no change';
+  function chip(from, a) {
+    const d = a.weight - from;
+    if (a.flag === 'cap') return '<span class="neu">(held for PT review)</span>';
+    const cls = d > 0 ? 'pos' : d < 0 ? 'neg' : 'neu';
+    const txt = d > 0 ? `+${fmt(d)} ${S.unit}` : d < 0 ? `${fmt(d)} ${S.unit}` : 'no change';
     return `<span class="${cls}">(${txt})</span>`;
   }
 
@@ -419,10 +443,8 @@
       <input id="rm" type="number" inputmode="decimal" min="1" step="any" value="${S.rm ?? ''}" placeholder="${S.unit === 'kg' ? 'e.g. 40' : 'e.g. 95'}">
       <div class="err" id="rm-err"></div>
 
-      <div class="field" style="margin-top:16px;font-weight:600;font-size:.92rem">Adjustment size<span class="hint" style="display:block;font-weight:400;color:var(--muted);font-size:.82rem">How much the weight changes based on your reps. Use the one your PT chose for you.</span></div>
-      ${seg('pct', [{ v: 5, l: '5%', s: 'Gradual' }, { v: 10, l: '10%', s: 'Faster' }], S.pct)}
 
-      <div class="field" style="margin-top:16px;font-weight:600;font-size:.92rem">Round weights to the nearest</div>
+      <div class="field" style="margin-top:16px;font-weight:600;font-size:.92rem">Smallest weight jump you have<span class="hint" style="display:block;font-weight:400;color:var(--muted);font-size:.82rem">For example, dumbbells that go up by 5 lb. Weights are rounded to this.</span></div>
       ${seg('inc', incs.map(v => ({ v, l: `${v} ${S.unit}` })), S.inc)}
 
       <div class="preview" id="setup-preview"></div>
@@ -431,7 +453,7 @@
   }
 
   function vSet(n) {
-    const p = plan(S);
+    const { p, a4 } = session(S);
     const cfg = {
       1: { w: p.set1, tag: 'Warm-up', target: '12 reps', rest: 120, reps: 'r1',
            body: 'Light and controlled. This gets your muscles and joints ready. Do not push to failure.' },
@@ -439,12 +461,12 @@
            body: 'A little heavier. Keep a smooth, steady pace with good form.' },
       3: { w: p.set3, tag: 'Working set', target: 'As many reps as you can', rest: 180, reps: 'r3',
            body: 'Do as many good-form reps as you can. Stop when your form starts to slip or you could not do one more clean rep.' },
-      4: { w: adjust(p.set3, S.r3 ?? 10, S.pct, S.inc).weight, tag: 'Final working set', target: 'As many reps as you can', rest: 0, reps: 'r4',
+      4: { w: a4.weight, tag: 'Final working set', target: 'As many reps as you can', rest: 0, reps: 'r4',
            body: 'Same idea: as many good-form reps as you can. This set sets your weight for next time.' }
     }[n];
     const amrap = n >= 3;
     let adjLine = '';
-    if (n === 4) adjLine = `<div class="note">Based on your ${S.r3} reps on Set 3, your weight changed ${chip(adjust(p.set3, S.r3, S.pct, S.inc).pct)}.</div>`;
+    if (n === 4) adjLine = `<div class="note">Based on your ${S.r3} good-form reps on Set 3: ${chip(p.set3, a4)}.</div>` + flagNote(a4, S.r3, 'Set 3', S.unit);
     return `<div class="card">
       <div class="eyebrow">Set ${n} of 4 &middot; ${cfg.tag}</div>
       <h2>${esc(S.exercise || 'Your exercise')}</h2>
@@ -453,7 +475,7 @@
       <p class="lead" style="margin-top:10px">${cfg.body}</p>
       ${adjLine}
       ${amrap ? '<div class="note warn">Stop right away if you feel sharp or increasing pain.</div>' : ''}
-      <label class="field" for="reps">How many reps did you complete?</label>
+      <label class="field" for="reps">How many ${amrap ? 'good-form ' : ''}reps did you complete?${amrap ? '<span class="hint">Only count reps done with good form. Reps with poor form do not count.</span>' : ''}</label>
       ${repsInput('reps', S[cfg.reps])}
       <div class="err" id="reps-err"></div>
       <div class="preview" id="reps-preview"></div>
@@ -466,9 +488,7 @@
   }
 
   function vResults() {
-    const p = plan(S);
-    const a4 = adjust(p.set3, S.r3, S.pct, S.inc);
-    const nx = adjust(a4.weight, S.r4, S.pct, S.inc);
+    const { p, a4, nx } = session(S);
     const rows = [
       ['Set 1 (warm-up)', p.set1, S.r1],
       ['Set 2 (warm-up)', p.set2, S.r2],
@@ -481,12 +501,13 @@
       <div class="result-hero">
         <div class="lbl">Your next 10RM weight</div>
         <div class="big">${fmt(nx.weight)}<small>${S.unit}</small></div>
-        <div style="font-size:.9rem;color:#ddd">${S.r4} reps on Set 4 ${chip(nx.pct).replace('class="neu"', 'style="color:#bbb"')} from ${fmt(a4.weight)} ${S.unit}. Start Set 3 here next time.</div>
+        <div style="font-size:.9rem;color:#ddd">${S.r4} good-form reps on Set 4 ${chip(a4.weight, nx).replace('class="neu"', 'style="color:#bbb"')} from ${fmt(a4.weight)} ${S.unit}. This is your new 10RM.</div>
       </div>
+      ${flagNote(a4, S.r3, 'Set 3', S.unit)}${flagNote(nx, S.r4, 'Set 4', S.unit)}
       <table class="sum"><thead><tr><th>Set</th><th>Weight</th><th>Reps</th></tr></thead><tbody>
         ${rows.map(r => `<tr><td>${r[0]}</td><td>${fmt(r[1])} ${S.unit}</td><td>${r[2]}</td></tr>`).join('')}
       </tbody></table>
-      <p style="font-size:.82rem;color:var(--muted);margin:10px 0 0">Adjustment size: ${S.pct}% &middot; ${new Date().toLocaleDateString()}</p>
+      <p style="font-size:.82rem;color:var(--muted);margin:10px 0 0">${new Date().toLocaleDateString()}</p>
       <div class="actions">
         <button class="btn" data-act="save" ${S.saved ? 'disabled' : ''}>${S.saved ? 'Saved' : 'Save to history'}</button>
         <button class="btn ghost" data-act="new">New workout</button>
@@ -513,7 +534,7 @@
       ${chart(pts)}
       ${pts.slice().reverse().map(x => `<div class="hist-item"><div><div class="ex">${esc(x.exercise)}</div>
         <div class="meta">${dayStr(x.day)} &middot; Set 3: ${fmt(x.set3)} &times; ${x.r3} &middot; Set 4: ${fmt(x.set4)} &times; ${x.r4}</div></div>
-        <div class="w">${fmt(x.next)} ${x.unit}<div class="meta">next 10RM</div></div></div>`).join('')}
+        <div class="w">${fmt(x.next)} ${x.unit}<div class="meta">${x.flag ? '<span class="neg">PT review</span>' : 'next 10RM'}</div></div></div>`).join('')}
       <div class="actions"><button class="btn secondary" style="flex:1" data-act="clear">Clear history</button></div>
       <p style="font-size:.8rem;color:var(--muted);text-align:center">Clearing removes workouts from this device. Old links you saved still work.</p></div>`;
   }
@@ -533,27 +554,31 @@
   }
 
   function vAbout() {
-    const r = (m, s) => { const v = m * s; return v > 0 ? `+${fmt(v)}%` : v < 0 ? `${fmt(v)}%` : 'No change'; };
+    const r = v => v > 0 ? `+${fmt(v)}%` : v < 0 ? `${fmt(v)}%` : 'No change';
     return `<div class="card"><div class="eyebrow">How it works</div><h2>What is APRE10?</h2>
       <p class="lead">APRE stands for Autoregulating Progressive Resistance Exercise. Instead of following a fixed plan, your weights adjust to how strong you are <em>that day</em>. Good day, the weight goes up. Tired or sore, it comes down. "10" means it is built around the weight you can lift 10 times (your 10RM).</p>
       <h3 style="margin-top:18px">Each workout</h3>
       <table class="ref"><thead><tr><th>Set</th><th>Weight</th><th>Reps</th></tr></thead><tbody>
-        <tr><td>1</td><td>50% of 10RM</td><td>12</td></tr>
-        <tr><td>2</td><td>75% of 10RM</td><td>10</td></tr>
+        <tr><td>1</td><td>50% of 10RM (rounded down)</td><td>12</td></tr>
+        <tr><td>2</td><td>75% of 10RM (rounded down)</td><td>10</td></tr>
         <tr><td>3</td><td>100% of 10RM</td><td>As many as possible</td></tr>
         <tr><td>4</td><td>Adjusted from Set 3</td><td>As many as possible</td></tr></tbody></table>
-      <p style="font-size:.9rem">Your Set 3 reps set the Set 4 weight. Your Set 4 reps set next workout's 10RM.</p>
+      <p style="font-size:.9rem">Your Set 3 reps set the Set 4 weight. Your Set 4 reps set your new 10RM for next workout, using the same table. Only good-form reps count.</p>
       <h3 style="margin-top:18px">Adjustment table</h3>
-      <table class="ref"><thead><tr><th>Reps done</th><th>5% setting</th><th>10% setting</th></tr></thead><tbody>
-        ${TIERS.map(t => `<tr><td>${t.label}</td><td>${r(t.mult, 5)}</td><td>${r(t.mult, 10)}</td></tr>`).join('')}</tbody></table>
-      <p style="font-size:.85rem;color:var(--muted)">Weights are rounded to your chosen increment. If rounding would cancel out a change, the weight still moves by one increment.</p>
+      <table class="ref"><thead><tr><th>Good reps</th><th>Change</th><th>Mann's original</th></tr></thead><tbody>
+        ${TIERS.map(t => `<tr><td>${t.label}</td><td>${r(t.pct)}${t.flag ? ' + PT review' : ''}</td><td>${t.mann}</td></tr>`).join('')}</tbody></table>
+      <ul class="plain" style="font-size:.85rem;color:var(--muted)">
+        <li>New weights round to your smallest weight jump (exact halfway rounds down). If rounding would cancel a change, the weight still moves one jump.</li>
+        <li>Weight can always go down, to a minimum of one jump.</li>
+        <li>If going up one jump would be more than +${MAX_INCREASE_PCT}% (for example 20 to 25 lb), the weight stays the same and is flagged for your PT.</li>
+      </ul>
       <h3 style="margin-top:18px">Tips</h3>
       <ul class="plain">
         <li>Rest about 2 minutes after warm-ups and 3 minutes before Set 4.</li>
         <li>Only count reps done with good form.</li>
         <li>Stop if you feel sharp or increasing pain and let your PT know.</li>
       </ul>
-      <p style="font-size:.8rem;color:var(--muted);margin-top:16px">Based on Mann JB et al. (2010), J Strength Cond Res 24(7):1718-1723, and Knight KL (1979), Med Sci Sports 11(4):336-340.</p>
+      <p style="font-size:.8rem;color:var(--muted);margin-top:16px">Based on Mann JB et al. (2010), J Strength Cond Res 24(7):1718-1723, Knight KL (1979), Med Sci Sports 11(4):336-340, and <a href="https://training-conditioning.com/article/in-control" target="_blank" rel="noopener" style="color:var(--green-dark)">"In Control," Training &amp; Conditioning</a>.</p>
     </div>`;
   }
 
@@ -588,9 +613,9 @@
         S[key] = Number.isFinite(v) && v >= 0 ? Math.min(v, 60) : null; save();
         const pv = document.getElementById('reps-preview');
         if (S.step >= 3 && S[key] != null) {
-          const base = S.step === 3 ? plan(S).set3 : adjust(plan(S).set3, S.r3, S.pct, S.inc).weight;
-          const a = adjust(base, S[key], S.pct, S.inc);
-          pv.innerHTML = `${S.step === 3 ? 'Set 4' : 'Next workout'} weight: <b>${fmt(a.weight)} ${S.unit}</b> ${chip(a.pct)}`;
+          const base = S.step === 3 ? plan(S).set3 : session(S).a4.weight;
+          const a = adjust(base, S[key], S.inc);
+          pv.innerHTML = `${S.step === 3 ? 'Set 4' : 'Next workout'} weight: <b>${fmt(a.weight)} ${S.unit}</b> ${chip(base, a)}${a.flag ? ' &middot; <span class="neg">PT review</span>' : ''}`;
         } else pv.textContent = '';
         reps.classList.remove('invalid'); document.getElementById('reps-err').textContent = '';
       };
@@ -637,15 +662,15 @@
       return go(S.step + 1);
     }
     if (act === 'save') {
-      const p = plan(S), a4 = adjust(p.set3, S.r3, S.pct, S.inc), nx = adjust(a4.weight, S.r4, S.pct, S.inc);
+      const { p, a4, nx } = session(S);
       const h = loadHist();
-      h.push({ id: newId(), day: today(), exercise: S.exercise || 'Exercise', unit: S.unit, pct: S.pct,
-               set3: p.set3, r3: S.r3, set4: a4.weight, r4: S.r4, next: nx.weight });
+      h.push({ id: newId(), day: today(), exercise: S.exercise || 'Exercise', unit: S.unit, pct: 0,
+               set3: p.set3, r3: S.r3, set4: a4.weight, r4: S.r4, next: nx.weight,
+               flag: [a4.flag, nx.flag].filter(Boolean).map(f => f[0]).join('') });
       S.saved = true; save(); saveHist(h); render(); return;
     }
     if (act === 'new') {
-      const p = plan(S), nx = adjust(adjust(p.set3, S.r3, S.pct, S.inc).weight, S.r4, S.pct, S.inc).weight;
-      const keep = { exercise: S.exercise, unit: S.unit, pct: S.pct, inc: S.inc, rm: nx };
+      const keep = { exercise: S.exercise, unit: S.unit, inc: S.inc, rm: session(S).nx.weight };
       S = Object.assign(fresh(), keep); return go(0);
     }
     if (act === 'print') return window.print();
@@ -672,7 +697,7 @@
   if (embedded && 'ResizeObserver' in window) new ResizeObserver(notifyHeight).observe(document.body);
 
   // Expose pure logic for testing.
-  window.APRE10 = { adjust, plan, tierFor, TIERS, encode, decode };
+  window.APRE10 = { adjust, plan, session, tierFor, TIERS, MAX_INCREASE_PCT, encode, decode };
 
   async function boot() {
     const m = location.hash.match(/^#apre=([zj][A-Za-z0-9_-]+)$/);
@@ -681,7 +706,7 @@
         const d = await decode(m[1]);
         const fromLink = !loadHist().length;
         const added = mergeHist(d.hist);
-        if (fromLink && d.settings && S.step === 0) { S.unit = d.settings[0]; S.pct = d.settings[1]; S.inc = d.settings[2]; }
+        if (fromLink && d.settings && S.step === 0) { S.unit = d.settings[0]; S.inc = d.settings[2]; }
         const last = d.hist[d.hist.length - 1];
         if (last && S.step === 0 && !S.rm) { S.exercise = last.exercise; S.rm = last.next; S.unit = last.unit; }
         save();
