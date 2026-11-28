@@ -226,7 +226,7 @@
      Set 1: 12 reps @ 50% of 10RM, Set 2: 10 reps @ 75% of 10RM (warm-ups round DOWN)
      Set 3: max good-form reps @ 10RM   -> reps set the Set 4 load
      Set 4: max good-form reps @ adjusted load -> reps set next session's 10RM
-     Adjusted loads round to the nearest increment (ties round down). If rounding cancels a
+     Adjusted loads round to the nearest increment (ties round up for increases, down for decreases). If rounding cancels a
      change, move one increment that way. Decreases are always allowed down to MIN_LOAD
      (one increment). An increase bigger than MAX_INCREASE_PCT is held and flagged. */
   const MAX_INCREASE_PCT = 15;
@@ -242,12 +242,14 @@
   const tierFor = reps => TIERS.find(t => reps >= t.min && reps <= t.max);
   const roundDown = (w, inc) => Math.floor(w / inc + EPS) * inc;
   const roundNearestTieDown = (w, inc) => Math.ceil(w / inc - 0.5 - EPS) * inc;
+  const roundNearestTieUp = (w, inc) => Math.floor(w / inc + 0.5 + EPS) * inc;
   const fmt = n => (Math.round(n * 100) / 100).toString();
 
   // Returns { weight, pct (table %), flag: null | 'low' | 'cap', tried (load that was held back) }
   function adjust(weight, reps, inc) {
     const t = tierFor(reps), pct = t.pct;
-    let next = roundNearestTieDown(weight * (1 + pct / 100), inc);
+    const target = weight * (1 + pct / 100);
+    let next = pct > 0 ? roundNearestTieUp(target, inc) : roundNearestTieDown(target, inc);
     if (pct > 0 && next <= weight) next = weight + inc;
     if (pct < 0 && next >= weight) next = weight - inc;
     if (pct < 0) next = Math.max(inc, next);
@@ -568,7 +570,7 @@
       <table class="ref"><thead><tr><th>Good reps</th><th>Change</th><th>Mann's original</th></tr></thead><tbody>
         ${TIERS.map(t => `<tr><td>${t.label}</td><td>${r(t.pct)}${t.flag ? ' + PT review' : ''}</td><td>${t.mann}</td></tr>`).join('')}</tbody></table>
       <ul class="plain" style="font-size:.85rem;color:var(--muted)">
-        <li>New weights round to your smallest weight jump (exact halfway rounds down). If rounding would cancel a change, the weight still moves one jump.</li>
+        <li>New weights round to your smallest weight jump (exactly halfway rounds up for increases and down for decreases). If rounding would cancel a change, the weight still moves one jump.</li>
         <li>Weight can always go down, to a minimum of one jump.</li>
         <li>If going up one jump would be more than +${MAX_INCREASE_PCT}% (for example 20 to 25 lb), the weight stays the same and is flagged for your PT.</li>
       </ul>
